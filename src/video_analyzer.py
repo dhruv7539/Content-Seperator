@@ -13,7 +13,7 @@ Features extracted:
 import cv2
 import numpy as np
 from typing import List, Dict, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tqdm import tqdm
 
 
@@ -26,7 +26,7 @@ class FrameFeatures:
     brightness: float
     contrast: float
     edge_density: float
-    dominant_colors: List[Tuple[int, int, int]]
+    dominant_colors: List[Tuple[int, int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -92,23 +92,20 @@ class VideoAnalyzer:
         
         return histogram
     
-    def calculate_brightness(self, frame: np.ndarray) -> float:
-        """Calculate average brightness of frame."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        return float(np.mean(gray))
+    def calculate_brightness(self, gray_frame: np.ndarray) -> float:
+        """Calculate average brightness from a grayscale frame."""
+        return float(np.mean(gray_frame))
     
-    def calculate_contrast(self, frame: np.ndarray) -> float:
-        """Calculate contrast (standard deviation of pixel values)."""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        return float(np.std(gray))
+    def calculate_contrast(self, gray_frame: np.ndarray) -> float:
+        """Calculate contrast (standard deviation of grayscale pixel values)."""
+        return float(np.std(gray_frame))
     
-    def calculate_edge_density(self, frame: np.ndarray) -> float:
+    def calculate_edge_density(self, gray_frame: np.ndarray) -> float:
         """
         Calculate edge density using Canny edge detection.
         Higher edge density = more visual complexity.
         """
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 50, 150)
+        edges = cv2.Canny(gray_frame, 50, 150)
         edge_density = np.sum(edges > 0) / edges.size
         return float(edge_density)
     
@@ -160,13 +157,17 @@ class VideoAnalyzer:
         
         return is_change, difference
     
-    def analyze_video(self, sample_rate: int = 1, progress_callback=None) -> Dict:
+    def analyze_video(self, sample_rate: int = 1, progress_callback=None,
+                      compute_motion: bool = False,
+                      compute_dominant_colors: bool = False) -> Dict:
         """
         Analyze the entire video and extract features.
         
         Args:
             sample_rate: Analyze every Nth frame (1 = all frames)
             progress_callback: Optional callback for progress updates
+            compute_motion: Whether to compute dense optical flow motion
+            compute_dominant_colors: Whether to run k-means dominant color extraction
             
         Returns:
             Dictionary containing all analysis results
@@ -185,7 +186,7 @@ class VideoAnalyzer:
         pbar = tqdm(total=total_frames, desc="Analyzing video", disable=progress_callback is not None)
         
         while True:
-            ret, frame = self.cap.read()
+            ret = self.cap.grab()
             if not ret:
                 break
             
@@ -193,13 +194,18 @@ class VideoAnalyzer:
                 frame_idx += 1
                 continue
             
+            ret, frame = self.cap.retrieve()
+            if not ret:
+                break
+            
             timestamp = frame_idx / self.fps
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             
             histogram = self.extract_color_histogram(frame)
-            brightness = self.calculate_brightness(frame)
-            contrast = self.calculate_contrast(frame)
-            edge_density = self.calculate_edge_density(frame)
-            dominant_colors = self.get_dominant_colors(frame)
+            brightness = self.calculate_brightness(gray)
+            contrast = self.calculate_contrast(gray)
+            edge_density = self.calculate_edge_density(gray)
+            dominant_colors = self.get_dominant_colors(frame) if compute_dominant_colors else []
             
             features = FrameFeatures(
                 frame_idx=frame_idx,
@@ -213,8 +219,9 @@ class VideoAnalyzer:
             self.frame_features.append(features)
             
             if prev_frame is not None:
-                motion = self.calculate_motion(prev_frame, frame)
-                self.motion_scores.append(motion)
+                if compute_motion:
+                    motion = self.calculate_motion(prev_frame, frame)
+                    self.motion_scores.append(motion)
                 
                 is_change, confidence = self.detect_scene_change(prev_histogram, histogram)
                 if is_change:
