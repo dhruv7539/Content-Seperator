@@ -71,7 +71,13 @@ def analyze_video(video_path, output_path=None, use_ground_truth=False, info_dir
     if info_path and use_ground_truth:
         print(f"Using ground truth: {info_path}")
     
+    import time as _t
+    last_print = [0.0]
     def progress_callback(value, message=""):
+        now = _t.monotonic()
+        if value < 1.0 and now - last_print[0] < 0.5:
+            return
+        last_print[0] = now
         bar_length = 40
         filled = int(bar_length * value)
         bar = '=' * filled + '-' * (bar_length - filled)
@@ -180,6 +186,98 @@ def format_time(seconds):
     return f"{minutes:02d}:{secs:02d}"
 
 
+def evaluate_against_ground_truth(video_path, detected_path=None, info_dir=None):
+    """Evaluate a detected segmentation against the ground truth file.
+
+    Resolves detected JSON (from --output, sibling .segmentation.json, or video
+    stem) and ground truth JSON (from --info-dir or default video_info/).
+    Prints per-class precision/recall/F1/IoU at 0.1s resolution.
+    """
+    setup_path()
+    from src.segmentation import (
+        SegmentationResult, GroundTruthSegmenter, SegmentType,
+    )
+    from src.evaluation import SegmentationEvaluator
+
+    video_path = Path(video_path)
+
+    if detected_path is None:
+        for candidate in (
+            video_path.with_suffix('.segmentation.json'),
+            video_path.parent / f'{video_path.stem}.segmentation.json',
+            Path.cwd() / f'{video_path.stem}.segmentation.json',
+        ):
+            if candidate.exists():
+                detected_path = candidate
+                break
+    if not detected_path or not Path(detected_path).exists():
+        print(f"Error: detected segmentation not found. Run --analyze first.")
+        return
+
+    if info_dir:
+        info_path = Path(info_dir) / f'{video_path.stem}.json'
+    else:
+        info_path = video_path.parent.parent / 'video_info' / f'{video_path.stem}.json'
+        if not info_path.exists():
+            info_path = video_path.parent / 'video_info' / f'{video_path.stem}.json'
+    if not info_path.exists():
+        print(f"Error: ground truth not found at {info_path}")
+        return
+
+    detected = SegmentationResult.load(str(detected_path))
+    gt = GroundTruthSegmenter(str(video_path), str(info_path)).get_segmentation()
+
+    print(f"\n{'='*64}")
+    print(f"Evaluation: {video_path.name}")
+    print(f"  Detected: {detected_path}")
+    print(f"  Ground truth: {info_path}")
+    print(f"  Duration: {format_time(detected.duration)}  GT duration: {format_time(gt.duration)}")
+    print(f"{'='*64}")
+
+    gt_types = {seg.segment_type for seg in gt.segments
+                if seg.segment_type != SegmentType.CORE_CONTENT}
+    if not gt_types:
+        gt_types = {SegmentType.AD}
+
+    evaluator = SegmentationEvaluator(resolution=0.1)
+    print(f"{'Class':14s}  {'Prec':>7s}  {'Recall':>7s}  {'F1':>7s}  {'IoU':>7s}  "
+          f"{'GT(s)':>7s}  {'Det(s)':>7s}")
+    for st in sorted(gt_types, key=lambda x: x.value):
+        m = evaluator.evaluate(detected, gt, target_type=st)
+        gt_dur = sum(s.duration for s in gt.segments if s.segment_type == st)
+        det_dur = sum(s.duration for s in detected.segments if s.segment_type == st)
+        print(f"{st.value:14s}  {m.precision:7.2%}  {m.recall:7.2%}  "
+              f"{m.f1_score:7.2%}  {m.iou:7.2%}  {gt_dur:7.1f}  {det_dur:7.1f}")
+
+    # Aggregate non-content (collapse all GT non-content into one binary mask)
+    import numpy as np
+    duration = max(detected.duration, gt.duration)
+    n = int(duration / evaluator.resolution) + 1
+
+    def union_mask(segs):
+        mask = np.zeros(n, dtype=bool)
+        for s in segs:
+            if s.segment_type != SegmentType.CORE_CONTENT:
+                i0 = int(s.start_time / evaluator.resolution)
+                i1 = int(s.end_time / evaluator.resolution)
+                mask[i0:min(i1, n)] = True
+        return mask
+
+    d = union_mask(detected.segments)
+    g = union_mask(gt.segments)
+    tp = int(np.sum(d & g)) * evaluator.resolution
+    fp = int(np.sum(d & ~g)) * evaluator.resolution
+    fn = int(np.sum(~d & g)) * evaluator.resolution
+    p = tp / (tp + fp) if tp + fp else 0
+    r = tp / (tp + fn) if tp + fn else 0
+    f1 = 2 * p * r / (p + r) if p + r else 0
+    iou = tp / (tp + fp + fn) if tp + fp + fn else 0
+    print(f"{'-'*64}")
+    print(f"{'non_content':14s}  {p:7.2%}  {r:7.2%}  {f1:7.2%}  {iou:7.2%}  "
+          f"{tp+fn:7.1f}  {tp+fp:7.1f}")
+    print(f"{'='*64}\n")
+
+
 def list_videos(video_dir):
     """List available videos and their segmentation status."""
     video_dir = Path(video_dir)
@@ -242,7 +340,9 @@ Examples:
                        help='List videos in directory')
     parser.add_argument('--segmentation', '-s', metavar='PATH',
                        help='Load existing segmentation JSON for player')
-    
+    parser.add_argument('--evaluate', '-e', action='store_true',
+                       help='Evaluate detected segmentation against ground truth')
+
     args = parser.parse_args()
     
     if args.list:
@@ -265,8 +365,14 @@ Examples:
             use_ground_truth=args.ground_truth,
             info_dir=args.info_dir
         )
+        if args.evaluate:
+            evaluate_against_ground_truth(args.video, args.output, args.info_dir)
         return
-    
+
+    if args.evaluate and args.video:
+        evaluate_against_ground_truth(args.video, args.segmentation, args.info_dir)
+        return
+
     launch_player(args.video, args.segmentation)
 
 

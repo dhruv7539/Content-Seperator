@@ -256,7 +256,7 @@ class VideoMetadata:
                 cmd,
                 capture_output=True,
                 text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
             )
             data = json.loads(result.stdout)
             
@@ -297,7 +297,7 @@ def ensure_ffmpeg_available() -> bool:
         result = subprocess.run(
             ['ffmpeg', '-version'],
             capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
         )
         return result.returncode == 0
     except FileNotFoundError:
